@@ -1,4 +1,4 @@
-# DiGIT-Scrape v1.1.0
+# DiGIT-Scrape v1.1.1
 
 ```
     ____  _ ________________   _____
@@ -9,7 +9,7 @@
                                                 /_/
 ```
 
-Async OSINT exposure scraper by **DezTheJackal**. Run it with no arguments for an interactive **1-10 menu**, or use the CLI flags below. Feed it an email, username, full name,
+Async OSINT exposure scraper by **DezTheJackal**. Run it with no arguments for the interactive **numbered menu** (you only pick numbers, then type your target), or use the CLI flags below. Feed it an email, username, full name,
 domain, phone number or IP (or a whole list) and it reports breaches, public footprint,
 leak mentions and sensitive exposure, with severity-rated findings and a hashed evidence report (JSON, Markdown and a neon HTML dashboard).
 
@@ -120,5 +120,6 @@ Apache License 2.0. See `LICENSE` and `NOTICE`. Copyright 2026 DezTheJackal.
 
 ## Changelog
 
+- **1.1.1**: every menu choice is now a number (yes/no, stealth, proxy, formats, accuracy); only targets, paths and references are typed.
 - **1.1.0**: interactive 1-10 menu, HTML dashboard, resilient HTTP layer (rotation, pacing, canary, cooldown re-pass, proxies/Tor), profile extraction and cross-source correlation, `--deep` GitHub enrichment, TLS/headers/takeover/InternetDB checks, ~50 username sites.
 - **1.0.0**: initial release (email/username/name/domain/phone/IP, breaches, dorks, consent-gated exposure check, hashed reports).
