@@ -2,7 +2,7 @@
 # Copyright 2026 DezTheJackal
 # Licensed under the Apache License, Version 2.0 (see LICENSE).
 """
-DiGIT-Scrape v1.1.0 - Async OSINT exposure scraper
+DiGIT-Scrape v1.1.1 - Async OSINT exposure scraper
 ===================================================
 
 Identifiers : email, username, full name, domain, phone, IP (auto-detected)
@@ -71,7 +71,7 @@ try:
 except ImportError:
     phonenumbers = None
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 TOOL = "DiGIT-Scrape"
 ACCEPT_FILE = Path.home() / ".digit_scrape_accepted"
 log = logging.getLogger("digit")
@@ -1545,11 +1545,11 @@ async def amain(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- #
 # Interactive menu (1-10)
 # --------------------------------------------------------------------------- #
-MENU = [("1", "Auto-detect scan (any identifier)"), ("2", "Email investigation (breaches, profiles, domain)"),
-        ("3", "Username hunt (50 sites + profile extraction)"), ("4", "Full-name investigation"),
-        ("5", "Domain recon (DNS, CT, TLS, headers, takeover)"), ("6", "Phone number lookup"),
-        ("7", "IP address lookup"), ("8", "Batch scan from file"),
-        ("9", "Exposure check - victim support (consent-gated)"), ("10", "Settings (stealth, proxies, reports)")]
+MENU = ["Auto-detect scan (any identifier)", "Email investigation (breaches, profiles, domain)",
+        "Username hunt (50 sites + profile extraction)", "Full-name investigation",
+        "Domain recon (DNS, CT, TLS, headers, takeover)", "Phone number lookup", "IP address lookup",
+        "Batch scan from file", "Exposure check - victim support (consent-gated)",
+        "Settings (stealth, proxies, reports)"]
 
 
 def ask(msg: str, default: Optional[str] = None) -> Optional[str]:
@@ -1561,9 +1561,23 @@ def ask(msg: str, default: Optional[str] = None) -> Optional[str]:
     return v if v else default
 
 
-def yn(msg: str, default: bool = False) -> bool:
-    v = ask(f"{msg} [{'Y/n' if default else 'y/N'}]: ")
-    return default if not v else v.lower().startswith("y")
+def choose(title: str, options: list, default: Optional[int] = None, back: str = "Back") -> Optional[int]:
+    """Numbered selector. Returns the 1-based number picked, or None for 0 / EOF."""
+    print(C.c(C.CY, f"\n  {title}"))
+    for i, o in enumerate(options, 1):
+        print(f"  {C.c(C.M, '[' + str(i).rjust(2) + ']')} {o}")
+    print(f"  {C.c(C.D, '[ 0] ' + back)}")
+    while True:
+        v = ask(f"  Select [0-{len(options)}]> ", str(default) if default else None)
+        if v is None or v == "0":
+            return None
+        if v.isdigit() and 1 <= int(v) <= len(options):
+            return int(v)
+        warn(f"Enter a number from 0 to {len(options)}.")
+
+
+def yn(title: str, default: bool = True) -> bool:
+    return choose(title, ["Yes", "No"], 1 if default else 2) == 1
 
 
 def split_targets(raw: Optional[str], sep: str = ",") -> list:
@@ -1572,68 +1586,101 @@ def split_targets(raw: Optional[str], sep: str = ",") -> list:
 
 def settings_menu(args: argparse.Namespace) -> None:
     while True:
-        print(C.c(C.CY, "\n  SETTINGS"))
-        print(f"  [1] Stealth level: {args.stealth}  (0 fast | 1 balanced | 2 careful | 3 paranoid)")
-        print(f"  [2] Proxies/Tor:   {', '.join(p for p in args.proxies if p) or 'none'}")
-        print(f"  [3] Deep enrichment (GitHub commit e-mails etc.): {'ON' if args.deep else 'off'}")
-        print(f"  [4] Search-engine dorks: {'ON' if args.dorks else 'off'}")
-        print(f"  [5] Report formats: {', '.join(args.formats)}")
-        print(f"  [6] Output directory: {args.output or 'auto (digit_scrape_output/<timestamp>)'}")
-        print("  [0] Back")
-        c = ask("  Setting> ")
-        if c in (None, "0"):
+        px = [p for p in args.proxies if p]
+        acc = "Off" if not args.canary else ("Strict" if args.confirm404 else "Standard")
+        c = choose("SETTINGS", [
+            f"Stealth level ........ {['0 Fast', '1 Balanced', '2 Careful', '3 Paranoid'][args.stealth]}",
+            f"Proxies / Tor ........ {', '.join(px) if px else 'none (direct)'}",
+            f"Deep enrichment ...... {'ON' if args.deep else 'off'}",
+            f"Search-engine dorks .. {'ON' if args.dorks else 'off'}",
+            f"Report formats ....... {', '.join(args.formats) or 'json only'}",
+            f"Output folder ........ {args.output or 'auto (timestamped)'}",
+            f"Accuracy checks ...... {acc}"])
+        if c is None:
             return
-        if c == "1":
-            v = ask("  Level 0-3: ")
-            if v in ("0", "1", "2", "3"):
-                args.stealth = int(v)
+        if c == 1:
+            n = choose("STEALTH LEVEL", ["0 - Fast (no pacing, quickest, more blocks)", "1 - Balanced (default)",
+                                         "2 - Careful (slower, re-verifies every 404)",
+                                         "3 - Paranoid (very slow pacing, best with Tor/proxies)"],
+                       args.stealth + 1)
+            if n:
+                args.stealth = n - 1
                 args.confirm404 = args.stealth >= 2
-        elif c == "2":
-            v = ask("  Proxy URL (http://, socks5://), 'tor', or blank to clear: ")
-            args.proxies = [None] if not v else ([TOR_PROXY] if v == "tor" else [v])
-        elif c == "3":
-            args.deep = not args.deep
-        elif c == "4":
-            args.dorks = not args.dorks
-        elif c == "5":
-            v = ask("  Formats (comma list of json,md,html): ", "md,html")
-            args.formats = [x for x in split_targets(v) if x in ("md", "html", "json")] or ["md", "html"]
-        elif c == "6":
-            args.output = ask("  Output dir (blank = auto): ")
+        elif c == 2:
+            n = choose("PROXY", ["No proxy (direct)", "Tor (socks5://127.0.0.1:9050)", "Enter a proxy URL",
+                                 "Load proxy list from file"], 1)
+            if n == 1:
+                args.proxies = [None]
+            elif n == 2:
+                args.proxies = [TOR_PROXY]
+            elif n == 3:
+                v = ask("  Proxy URL (http://, https:// or socks5://)> ")
+                if v and re.match(r"^(https?|socks5h?|socks4)://", v):
+                    args.proxies = [v]
+                elif v:
+                    bad("Invalid proxy URL.")
+            elif n == 4:
+                v = ask("  Path to proxy list file> ")
+                try:
+                    lst = [l.strip() for l in Path(v or "").expanduser().read_text().splitlines()
+                           if re.match(r"^(https?|socks5h?|socks4)://", l.strip())]
+                    args.proxies = lst or [None]
+                    ok(f"Loaded {len(lst)} prox{'y' if len(lst) == 1 else 'ies'}.")
+                except OSError as e:
+                    bad(f"Cannot read file: {e}")
+        elif c == 3:
+            args.deep = yn("DEEP ENRICHMENT (GitHub profile API + commit e-mails)?", args.deep)
+        elif c == 4:
+            args.dorks = yn("SEARCH-ENGINE DORKS (slower, often blocked)?", args.dorks)
+        elif c == 5:
+            n = choose("REPORT FORMATS (results.json is always written)",
+                       ["HTML + Markdown", "HTML only", "Markdown only", "JSON only"], 1)
+            if n:
+                args.formats = [["html", "md"], ["html"], ["md"], []][n - 1]
+        elif c == 6:
+            n = choose("OUTPUT FOLDER", ["Auto (digit_scrape_output/<timestamp>)", "Enter a folder"], 1)
+            if n == 1:
+                args.output = None
+            elif n == 2:
+                args.output = ask("  Folder path> ") or args.output
+        elif c == 7:
+            n = choose("ACCURACY CHECKS", ["Standard (canary false-positive checks)",
+                                           "Strict (canary + re-verify every 404)", "Off (fastest)"], 1)
+            if n:
+                args.canary, args.confirm404 = [(True, False), (True, True), (False, False)][n - 1]
 
 
 def run_menu(args: argparse.Namespace) -> int:
     while True:
-        print(C.c(C.CY, "\n  MAIN MENU"))
-        for k, v in MENU:
-            print(f"  {C.c(C.M, '[' + k.rjust(2) + ']')} {v}")
-        print(f"  {C.c(C.D, '[ 0] Exit')}")
-        c = ask("\n  Select an option> ")
-        if c in (None, "0"):
+        c = choose("MAIN MENU", MENU, back="Exit")
+        if c is None:
             return 0
-        if c == "10":
+        if c == 10:
             settings_menu(args)
             continue
         a = copy.copy(args)
         a.target, a.batch, a.type, a.pivot, a.permute, a.exposure = None, None, "auto", False, False, False
-        if c in ("1", "2", "3", "5", "6", "7"):
-            kind = {"1": "auto", "2": "email", "3": "username", "5": "domain", "6": "phone", "7": "ip"}[c]
+        if c in (1, 2, 3, 5, 6, 7):
+            kind = {1: "auto", 2: "email", 3: "username", 5: "domain", 6: "phone", 7: "ip"}[c]
             a.type = kind
-            a.target = split_targets(ask(f"  {kind if kind != 'auto' else 'Target'}(s), comma separated> "))
-            if c == "2":
-                a.pivot = yn("  Also scan its username + domain?", True)
-        elif c == "4":
+            label = {"auto": "Target(s) (email / username / domain / phone / IP)", "email": "E-mail address(es)",
+                     "username": "Username(s)", "domain": "Domain(s)", "phone": "Phone number(s) with country code",
+                     "ip": "IP address(es)"}[kind]
+            a.target = split_targets(ask(f"\n  {label}, comma separated> "))
+            if c == 2:
+                a.pivot = yn("ALSO SCAN THIS EMAIL'S USERNAME AND DOMAIN?", True)
+        elif c == 4:
             a.type = "name"
-            a.target = split_targets(ask("  Full name(s), ';' separated> "), ";")
-            a.permute = yn("  Also scan likely usernames derived from the name?", False)
-        elif c == "8":
-            a.batch = ask("  Path to batch file> ")
+            a.target = split_targets(ask("\n  Full name(s), ';' separated> "), ";")
+            a.permute = yn("ALSO SCAN USERNAMES LIKELY DERIVED FROM THE NAME?", False)
+        elif c == 8:
+            a.batch = ask("\n  Path to batch file> ")
             if a.batch and not Path(a.batch).expanduser().is_file():
                 bad("File not found.")
                 continue
-        elif c == "9":
-            print(C.c(C.Y, "\n  Exposure check is for the subject or someone with the subject's explicit consent."))
-            if not yn("  Do you have that consent?", False):
+        elif c == 9:
+            print(C.c(C.Y, "\n  Exposure check is only for the subject, or someone with the subject's explicit consent."))
+            if not yn("DO YOU HAVE THAT CONSENT?", False):
                 warn("Cancelled.")
                 continue
             a.consent_ref = ask("  Consent/engagement reference (e.g. CLIENT-042)> ")
@@ -1641,10 +1688,7 @@ def run_menu(args: argparse.Namespace) -> int:
                 warn("A reference is required. Cancelled.")
                 continue
             a.exposure = True
-            a.target = split_targets(ask("  Subject identifier(s) (email/username/name/phone), comma separated> "))
-        else:
-            warn("Pick a number from the menu.")
-            continue
+            a.target = split_targets(ask("  Subject identifier(s) (email / username / name / phone), comma separated> "))
         if not (a.target or a.batch):
             continue
         try:
