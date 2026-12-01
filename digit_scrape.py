@@ -2,7 +2,7 @@
 # Copyright 2026 DezTheJackal
 # Licensed under the Apache License, Version 2.0 (see LICENSE).
 """
-DiGIT-Scrape v1.1.1 - Async OSINT exposure scraper
+DiGIT-Scrape v1.1.2 - Async OSINT exposure scraper
 ===================================================
 
 Identifiers : email, username, full name, domain, phone, IP (auto-detected)
@@ -71,7 +71,7 @@ try:
 except ImportError:
     phonenumbers = None
 
-__version__ = "1.1.1"
+__version__ = "1.1.2"
 TOOL = "DiGIT-Scrape"
 ACCEPT_FILE = Path.home() / ".digit_scrape_accepted"
 log = logging.getLogger("digit")
@@ -313,12 +313,15 @@ class Http:
                     sess, pkw = self._session(proxy)
                     async with sess.request(method, url, headers=hdr, proxy=pkw, **kw) as r:
                         raw = await r.content.read(max_bytes)
-                        text = raw.decode(r.get_encoding() or "utf-8", errors="replace") if raw else ""
+                        text = decode_body(raw, r.charset)
                         hmap = {k.lower(): v for k, v in r.headers.items()}
                         resp = Resp(r.status, text, str(r.url), detect_block(r.status, text), hmap)
                         ra = retry_after_seconds(r.headers)
-            except (aiohttp.ClientError, asyncio.TimeoutError, UnicodeError) as e:
-                log.debug("%s %s failed (%s) attempt %d", method, url, e, attempt + 1)
+            except Exception as e:  # noqa: BLE001 - a failed request must never abort a whole module
+                if isinstance(e, (aiohttp.ClientError, asyncio.TimeoutError, OSError)):
+                    log.debug("%s %s failed (%s) attempt %d", method, url, e, attempt + 1)
+                else:
+                    log.warning("unexpected error on %s %s: %s: %s", method, url, type(e).__name__, e)
                 if len(self.proxies) > 1:
                     st.proxy += 1  # dead/slow proxy: move on
                 if attempt < retries:
@@ -347,6 +350,16 @@ class Http:
 
     async def post(self, url: str, **kw) -> Optional[Resp]:
         return await self.request("POST", url, **kw)
+
+
+def decode_body(raw: bytes, charset: Optional[str]) -> str:
+    """Decode using the declared charset; fall back to UTF-8 for missing/unknown ones."""
+    if not raw:
+        return ""
+    try:
+        return raw.decode(charset or "utf-8", errors="replace")
+    except LookupError:
+        return raw.decode("utf-8", errors="replace")
 
 
 def jparse(resp: Optional[Resp]) -> Any:
@@ -1801,6 +1814,23 @@ def selftest() -> int:
                         "exposure": {"hits": [{"url": "https://e.com/<b>", "title": "t"}]}}],
                       [{"severity": "HIGH", "target": "t", "finding": "<script>x</script>"}], correlate([]))
     assert "<script>alert(1)" not in xss and "<img src=x" not in xss and "href='https://e.com" not in xss
+    assert decode_body(b"caf\xc3\xa9", None) == "caf\u00e9" and decode_body(b"x", "no-such-codec") == "x"
+    from aiohttp import web
+
+    async def regress() -> None:   # server sends JSON with NO charset (crashed v1.1.0/1.1.1)
+        app = web.Application()
+        app.add_routes([web.get("/j", lambda r: web.Response(body=b'{"ok": 1}', content_type="application/json")),
+                        web.get("/bad", lambda r: web.Response(body=b"x", headers={"Content-Type": "text/plain; charset=bogus"}))])
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, "127.0.0.1", 8799).start()
+        async with Http(5, 5, None, 0) as h:
+            r = await h.get("http://127.0.0.1:8799/j", retries=0)
+            assert r and r.status == 200 and jparse(r) == {"ok": 1}, r
+            r = await h.get("http://127.0.0.1:8799/bad", retries=0)
+            assert r and r.text == "x", r
+        await runner.cleanup()
+    asyncio.run(regress())
     print("selftest: all assertions passed")
     return 0
 
