@@ -1,4 +1,4 @@
-# DiGIT-Scrape v1.1.1
+# DiGIT-Scrape v1.1.2
 
 ```
     ____  _ ________________   _____
@@ -120,6 +120,7 @@ Apache License 2.0. See `LICENSE` and `NOTICE`. Copyright 2026 DezTheJackal.
 
 ## Changelog
 
+- **1.1.2**: fixed crash on servers that send no charset header (`Cannot compute fallback encoding`), which aborted email scans; a single failed request can no longer abort a whole module; added regression test.
 - **1.1.1**: every menu choice is now a number (yes/no, stealth, proxy, formats, accuracy); only targets, paths and references are typed.
 - **1.1.0**: interactive 1-10 menu, HTML dashboard, resilient HTTP layer (rotation, pacing, canary, cooldown re-pass, proxies/Tor), profile extraction and cross-source correlation, `--deep` GitHub enrichment, TLS/headers/takeover/InternetDB checks, ~50 username sites.
 - **1.0.0**: initial release (email/username/name/domain/phone/IP, breaches, dorks, consent-gated exposure check, hashed reports).
