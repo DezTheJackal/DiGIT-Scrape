@@ -2,7 +2,7 @@
 # Copyright 2026 DezTheJackal
 # Licensed under the Apache License, Version 2.0 (see LICENSE).
 """
-DiGIT-Scrape v1.2.0 - Async OSINT exposure scraper
+DiGIT-Scrape v1.2.1 - Async OSINT exposure scraper
 ===================================================
 
 Identifiers : email, username, full name, domain, phone, IP (auto-detected)
@@ -35,7 +35,7 @@ Usage
   python3 digit_scrape.py --set-key hunter        # save a key (hidden prompt)
   python3 digit_scrape.py --selftest
 
-Batch file: one target per line, '#' for comments, optional 'type:value' prefix
+Batch file: one target per line, '#' comment lines and trailing ' # notes', optional 'type:value' prefix
 """
 from __future__ import annotations
 
@@ -75,7 +75,7 @@ try:
 except ImportError:
     phonenumbers = None
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 TOOL = "DiGIT-Scrape"
 ACCEPT_FILE = Path.home() / ".digit_scrape_accepted"
 log = logging.getLogger("digit")
@@ -407,7 +407,8 @@ def detect_kind(raw: str) -> Target:
     v = raw.strip()
     if ":" in v and v.split(":", 1)[0].lower() in KINDS:
         k, val = v.split(":", 1)
-        return Target(k.lower(), val.strip())
+        k, val = k.lower(), val.strip()
+        return Target(k, val.lower() if k in ("email", "domain") else val)
     if EMAIL_RE.match(v):
         return Target("email", v.lower())
     try:
@@ -1796,27 +1797,42 @@ def correlate(results: list) -> dict:
 # --------------------------------------------------------------------------- #
 # Orchestration & reporting
 # --------------------------------------------------------------------------- #
+FREEMAIL = {"gmail.com", "googlemail.com", "yahoo.com", "outlook.com", "hotmail.com", "live.com", "icloud.com",
+            "me.com", "msn.com", "aol.com", "proton.me", "protonmail.com", "gmx.com", "mail.com", "yandex.com"}
+
+
+def _key(t: Target) -> tuple:
+    return (t.kind, t.value if t.kind == "name" else t.value.lower())
+
+
 def load_targets(args: argparse.Namespace) -> list[Target]:
     raw: list[str] = list(args.target or [])
     if args.batch:
         for ln in Path(args.batch).expanduser().read_text(encoding="utf-8", errors="replace").splitlines():
-            ln = ln.strip()
+            ln = ln.split(" #", 1)[0].strip()          # allow trailing ' # notes'
             if ln and not ln.startswith("#"):
                 raw.append(ln)
     targets: list[Target] = []
+    seen: set = set()
     for r in raw:
         t = Target(args.type, r) if args.type != "auto" else detect_kind(r)
-        if t not in targets:
+        if _key(t) not in seen:
+            seen.add(_key(t))
             targets.append(t)
     extra: list[Target] = []
     for t in targets:
         if args.pivot and t.kind == "email":
-            extra += [Target("username", t.value.split("@")[0]), Target("domain", t.value.split("@")[1])]
+            local, dom = t.value.split("@", 1)
+            if not local.isdigit():                    # numeric IDs (student numbers) collide across sites
+                extra.append(Target("username", local))
+            if dom.lower() not in FREEMAIL:            # never "recon" gmail.com / outlook.com
+                extra.append(Target("domain", dom))
         if args.permute and t.kind == "name":
             extra += [Target("username", p) for p in name_permutations(t.value)]
     args.derived = set()
     for e in extra:
-        if e not in targets:
+        if _key(e) not in seen:
+            seen.add(_key(e))
             targets.append(e)
             args.derived.add(e)  # pivot/permutation guesses: no consent-gated checks
     return targets
@@ -2368,6 +2384,15 @@ def selftest() -> int:
     finally:
         Http.request = real_req
         KEYS.clear()
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as td:
+        bf = Path(td) / "b.txt"
+        bf.write_text("# c\nemail:A.B@Gmail.com  # note\nemail:a.b@gmail.com\nemail:123456@student.x.ac.za\n"
+                      "username:Foo.Bar\nusername:foo.bar\nname:Jo Smith\n\n")
+        ns = argparse.Namespace(target=None, batch=str(bf), type="auto", pivot=True, permute=False)
+        got = [str(x) for x in load_targets(ns)]
+        assert got == ["email:a.b@gmail.com", "email:123456@student.x.ac.za", "username:Foo.Bar", "name:Jo Smith",
+                       "username:a.b", "domain:student.x.ac.za"], got
     print("selftest: all assertions passed")
     return 0
 
