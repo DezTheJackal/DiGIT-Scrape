@@ -2,7 +2,7 @@
 # Copyright 2026 DezTheJackal
 # Licensed under the Apache License, Version 2.0 (see LICENSE).
 """
-DiGIT-Scrape v1.1.2 - Async OSINT exposure scraper
+DiGIT-Scrape v1.2.0 - Async OSINT exposure scraper
 ===================================================
 
 Identifiers : email, username, full name, domain, phone, IP (auto-detected)
@@ -19,7 +19,8 @@ Reports     : results.json, report.md, report.html, SHA256SUMS.json
 Requirements: Python 3.9+, `pip install aiohttp`
 Optional    : `pip install phonenumbers`  (phone analysis)
               `pip install aiohttp-socks` (SOCKS5 proxies / --tor)
-Env (opt.)  : HIBP_API_KEY, GITHUB_TOKEN
+API keys    : Settings -> API keys in the menu (stored in ~/.config/digit_scrape/keys.json, chmod 600),
+              or env vars (HUNTER_API_KEY, VT_API_KEY, ... see --list-apis)
 
 Usage
 -----
@@ -30,6 +31,8 @@ Usage
   python3 digit_scrape.py -t jsmith --type username --deep
   python3 digit_scrape.py -b targets.txt -o ./cases/case01 --tor
   python3 digit_scrape.py -t john@example.com --pivot --exposure --consent-ref CLIENT-042
+  python3 digit_scrape.py --list-apis             # free OSINT API registry + key status
+  python3 digit_scrape.py --set-key hunter        # save a key (hidden prompt)
   python3 digit_scrape.py --selftest
 
 Batch file: one target per line, '#' for comments, optional 'type:value' prefix
@@ -39,6 +42,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import copy
+import getpass
 import hashlib
 import html as htmlmod
 import ipaddress
@@ -56,7 +60,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, NamedTuple, Optional
+from typing import Any, Callable, NamedTuple, Optional
 
 try:
     import aiohttp
@@ -71,7 +75,7 @@ try:
 except ImportError:
     phonenumbers = None
 
-__version__ = "1.1.2"
+__version__ = "1.2.0"
 TOOL = "DiGIT-Scrape"
 ACCEPT_FILE = Path.home() / ".digit_scrape_accepted"
 log = logging.getLogger("digit")
@@ -121,6 +125,14 @@ def banner() -> None:
         print(f"\033[38;5;{grad[i % len(grad)]}m{ln}{C.X}" if C.on else ln)
     print(C.c(C.M, f"  >> {TOOL} v{__version__}") + C.c(C.D, "  |  async OSINT exposure scraper  |  by DezTheJackal"))
     print(C.c(C.D, "  " + "=" * 62) + "\n")
+
+
+_SECRET_Q = re.compile(r"([?&](?:api_key|apikey|key|token|access_key)=)[^&\s]+", re.I)
+
+
+def redact(text: Any) -> str:
+    """Strip API keys from URLs/exception text before they reach logs."""
+    return _SECRET_Q.sub(r"\1***", str(text))
 
 
 def ok(msg): print(C.c(C.G, "[+] ") + msg)
@@ -242,6 +254,7 @@ class Http:
         self.sessions: dict = {}
         self.requests = 0
         self.block_events = 0
+        self.search_used: Counter = Counter()
 
     async def __aenter__(self) -> "Http":
         return self
@@ -286,7 +299,7 @@ class Http:
             st.next_ok = time.monotonic() + gap * random.uniform(0.6, 1.8)
 
     async def request(self, method: str, url: str, *, retries: int = 2, max_bytes: int = 750_000,
-                      pace: bool = True, accept_json: bool = False, slow: bool = False,
+                      pace: bool = True, accept_json: bool = False, slow: bool = False, detect_blocks: bool = True,
                       headers: Optional[dict] = None, **kw) -> Optional[Resp]:
         st = self.host(url)
         last: Optional[Resp] = None
@@ -315,13 +328,13 @@ class Http:
                         raw = await r.content.read(max_bytes)
                         text = decode_body(raw, r.charset)
                         hmap = {k.lower(): v for k, v in r.headers.items()}
-                        resp = Resp(r.status, text, str(r.url), detect_block(r.status, text), hmap)
+                        resp = Resp(r.status, text, str(r.url), detect_block(r.status, text) if detect_blocks else False, hmap)
                         ra = retry_after_seconds(r.headers)
             except Exception as e:  # noqa: BLE001 - a failed request must never abort a whole module
                 if isinstance(e, (aiohttp.ClientError, asyncio.TimeoutError, OSError)):
-                    log.debug("%s %s failed (%s) attempt %d", method, url, e, attempt + 1)
+                    log.debug("%s %s failed (%s) attempt %d", method, redact(url), redact(e), attempt + 1)
                 else:
-                    log.warning("unexpected error on %s %s: %s: %s", method, url, type(e).__name__, e)
+                    log.warning("unexpected error on %s %s: %s: %s", method, redact(url), type(e).__name__, redact(e))
                 if len(self.proxies) > 1:
                     st.proxy += 1  # dead/slow proxy: move on
                 if attempt < retries:
@@ -459,12 +472,10 @@ DDG_LINK = re.compile(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', re
 TAG = re.compile(r"<[^>]+>")
 
 
-async def search(http: Http, query: str, limit: int = 10) -> Optional[list[dict]]:
-    """DuckDuckGo HTML search. Returns None when blocked/failed (not 'no results')."""
-    async with http.search_lock:
-        r = await http.post("https://html.duckduckgo.com/html/", data={"q": query},
-                            headers={"Referer": "https://html.duckduckgo.com/"}, retries=1)
-        await asyncio.sleep(random.uniform(2.0, 4.5) if http.stealth else 1.0)
+async def _search_ddg(http: Http, query: str, limit: int) -> Optional[list]:
+    r = await http.post("https://html.duckduckgo.com/html/", data={"q": query},
+                        headers={"Referer": "https://html.duckduckgo.com/"}, retries=1)
+    await asyncio.sleep(random.uniform(2.0, 4.5) if http.stealth else 1.0)
     if not r or r.blocked or r.status != 200 or "anomaly-modal" in r.text:
         return None
     out = []
@@ -477,6 +488,45 @@ async def search(http: Http, query: str, limit: int = 10) -> Optional[list[dict]
         if len(out) >= limit:
             break
     return out
+
+
+async def _search_brave(http: Http, query: str, limit: int, key: str) -> Optional[list]:
+    r = await http.get(f"https://api.search.brave.com/res/v1/web/search?q={urllib.parse.quote(query)}"
+                       f"&count={min(limit, 20)}", headers={"X-Subscription-Token": key},
+                       accept_json=True, retries=1, detect_blocks=False)
+    await asyncio.sleep(1.1)  # free plan allows ~1 request/second
+    j = jparse(r)
+    if not r or r.status != 200 or not isinstance(j, dict):
+        return None
+    return [{"title": _clean(x.get("title", ""), 140), "url": x.get("url", "")}
+            for x in (j.get("web") or {}).get("results", [])][:limit]
+
+
+async def _search_serpapi(http: Http, query: str, limit: int, key: str) -> Optional[list]:
+    r = await http.get(f"https://serpapi.com/search.json?engine=google&num={min(limit, 20)}"
+                       f"&q={urllib.parse.quote(query)}&api_key={key}", accept_json=True, retries=1,
+                       detect_blocks=False)
+    j = jparse(r)
+    if not r or r.status != 200 or not isinstance(j, dict) or j.get("error"):
+        return None
+    return [{"title": _clean(x.get("title", ""), 140), "url": x.get("link", "")}
+            for x in j.get("organic_results", [])][:limit]
+
+
+async def search(http: Http, query: str, limit: int = 10) -> Optional[list]:
+    """Web search with automatic provider fallback: Brave API -> SerpAPI -> DuckDuckGo (keyless).
+    Returns None when every provider is blocked/failed (that is not the same as 'no results')."""
+    async with http.search_lock:
+        for prov in ("brave", "serpapi", "ddg"):
+            key = get_key(prov) if prov != "ddg" else "-"
+            if not key:
+                continue
+            res = (await _search_ddg(http, query, limit) if prov == "ddg" else
+                   await (_search_brave if prov == "brave" else _search_serpapi)(http, query, limit, key))
+            if res is not None:
+                http.search_used[prov] += 1
+                return res
+    return None
 
 
 def dorks_for(value: str, kind: str) -> dict[str, list[str]]:
@@ -751,12 +801,13 @@ async def mod_email(http: Http, t: Target, ctx: Ctx) -> dict:
     email = t.value
     domain = email.split("@", 1)[1]
     gh = hashlib.md5(email.encode()).hexdigest()  # noqa: S324 (Gravatar requires MD5)
-    key = os.environ.get("HIBP_API_KEY")
+    key = get_key("hibp")
     mx, grav, rdap, pgp, rep, xon, lc, *hibp = await asyncio.gather(
         doh(http, domain, "MX"), http.get(f"https://gravatar.com/{gh}.json"),
         http.get(f"https://rdap.org/domain/{domain}"),
         http.get(f"https://keys.openpgp.org/vks/v1/by-email/{urllib.parse.quote(email)}", max_bytes=4000, retries=1),
-        http.get(f"https://emailrep.io/{urllib.parse.quote(email)}", retries=1),
+        http.get(f"https://emailrep.io/{urllib.parse.quote(email)}", retries=1,
+                 headers={"Key": get_key("emailrep")} if get_key("emailrep") else None),
         breach_xon(http, email), breach_leakcheck(http, email),
         *([breach_hibp(http, email, key)] if key else []))
     res: dict[str, Any] = {"mx": mx, "deliverable_domain": bool(mx)}
@@ -968,8 +1019,8 @@ async def site_reliable(http: Http, site: Site, ctx: Ctx) -> bool:
 async def enrich_github(http: Http, user: str) -> dict:
     """--deep: profile API + e-mail addresses published in public push-event commit metadata."""
     hdr = {"Accept": "application/vnd.github+json"}
-    if os.environ.get("GITHUB_TOKEN"):
-        hdr["Authorization"] = f"Bearer {os.environ['GITHUB_TOKEN']}"
+    if get_key("github"):
+        hdr["Authorization"] = f"Bearer {get_key('github')}"
     u = urllib.parse.quote(user)
     uj = jparse(await http.get(f"https://api.github.com/users/{u}", headers=hdr, accept_json=True))
     out = json_summary(uj) if isinstance(uj, dict) else {}
@@ -1309,6 +1360,408 @@ MODULES = {"email": mod_email, "username": mod_username, "name": mod_name,
 
 
 # --------------------------------------------------------------------------- #
+# API keys: built-in registry of free OSINT APIs + local key store
+# --------------------------------------------------------------------------- #
+CONF_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "digit_scrape"
+KEYS_FILE = CONF_DIR / "keys.json"
+KEYS: dict = {}
+
+
+def load_keys() -> None:
+    KEYS.clear()
+    try:
+        data = json.loads(KEYS_FILE.read_text())
+        KEYS.update({k: v.strip() for k, v in data.items() if isinstance(v, str) and v.strip()})
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def save_keys() -> bool:
+    try:
+        CONF_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = KEYS_FILE.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)   # private from the first byte
+        with os.fdopen(fd, "w") as f:
+            json.dump(KEYS, f, indent=2)
+        os.replace(tmp, KEYS_FILE)
+        try:
+            os.chmod(KEYS_FILE, 0o600)
+        except OSError:
+            pass
+        return True
+    except OSError as e:
+        bad(f"Could not save keys: {e}")
+        return False
+
+
+def mask(key: str) -> str:
+    return "****" + key[-4:] if len(key) > 8 else "****"
+
+
+def get_key(api_id: str) -> Optional[str]:
+    api = API_BY_ID.get(api_id)
+    return (os.environ.get(api.env) if api else None) or KEYS.get(api_id)
+
+
+async def _api_get(http: Http, url: str, headers: Optional[dict] = None, ok404: bool = False):
+    """GET a keyed API. Returns (status, json | {'error': ...}); never raises."""
+    r = await http.get(url, headers=headers, accept_json=True, retries=1, detect_blocks=False)
+    if r is None:
+        return None, {"error": "network error"}
+    if r.status == 404 and ok404:
+        return 404, None
+    if r.status in (401, 403):
+        return r.status, {"error": f"key rejected or plan lacks access (HTTP {r.status})"}
+    if r.status == 429:
+        return 429, {"error": "rate-limited or quota exceeded (HTTP 429)"}
+    if r.status >= 400:
+        return r.status, {"error": f"HTTP {r.status}"}
+    return r.status, jparse(r)
+
+
+def _is_ip(v: str) -> bool:
+    try:
+        ipaddress.ip_address(v)
+        return True
+    except ValueError:
+        return False
+
+
+async def api_hunter(http: Http, key: str, t: Target) -> dict:
+    q = urllib.parse.quote(t.value)
+    if t.kind == "email":
+        st, j = await _api_get(http, f"https://api.hunter.io/v2/email-verifier?email={q}&api_key={key}")
+        if st is None or st >= 400 or not isinstance(j, dict):
+            return j or {"error": "no response"}
+        d = j.get("data") or {}
+        return {"status": d.get("status"), "score": d.get("score"), "disposable": d.get("disposable"),
+                "webmail": d.get("webmail"), "accept_all": d.get("accept_all"), "smtp_check": d.get("smtp_check"),
+                "sources": [{"domain": x.get("domain"), "url": x.get("uri"), "extracted_on": x.get("extracted_on"),
+                             "still_on_page": x.get("still_on_page")} for x in (d.get("sources") or [])[:10]]}
+    st, j = await _api_get(http, f"https://api.hunter.io/v2/domain-search?domain={q}&limit=10&api_key={key}")
+    if st is None or st >= 400 or not isinstance(j, dict):
+        return j or {"error": "no response"}
+    d = j.get("data") or {}
+    return {"organization": d.get("organization"), "email_pattern": d.get("pattern"),
+            "emails": [{"email": e.get("value"), "type": e.get("type"), "confidence": e.get("confidence"),
+                        "name": " ".join(x for x in (e.get("first_name"), e.get("last_name")) if x),
+                        "position": e.get("position"), "sources": len(e.get("sources") or [])}
+                       for e in d.get("emails", [])]}
+
+
+async def api_virustotal(http: Http, key: str, t: Target) -> dict:
+    path = "ip_addresses" if _is_ip(t.value) else "domains"
+    st, j = await _api_get(http, f"https://www.virustotal.com/api/v3/{path}/{urllib.parse.quote(t.value)}",
+                           {"x-apikey": key}, ok404=True)
+    if st is None or st >= 400 or j is None or not isinstance(j, dict):
+        return j or {"found": False}
+    a = (j.get("data") or {}).get("attributes") or {}
+    out = {"analysis": a.get("last_analysis_stats"), "reputation": a.get("reputation"),
+           "categories": a.get("categories"), "tags": a.get("tags"), "registrar": a.get("registrar"),
+           "as_owner": a.get("as_owner"), "asn": a.get("asn"), "country": a.get("country"),
+           "network": a.get("network")}
+    if isinstance(a.get("creation_date"), (int, float)):
+        out["created"] = datetime.fromtimestamp(a["creation_date"], timezone.utc).date().isoformat()
+    return {k: v for k, v in out.items() if v not in (None, "", {}, [])}
+
+
+async def api_abuseipdb(http: Http, key: str, t: Target) -> dict:
+    st, j = await _api_get(http, "https://api.abuseipdb.com/api/v2/check?maxAgeInDays=90&ipAddress="
+                           + urllib.parse.quote(t.value), {"Key": key})
+    if st is None or st >= 400 or not isinstance(j, dict):
+        return j or {"error": "no response"}
+    d = j.get("data") or {}
+    return {"abuse_score": d.get("abuseConfidenceScore"), "total_reports": d.get("totalReports"),
+            "distinct_reporters": d.get("numDistinctUsers"), "last_reported": d.get("lastReportedAt"),
+            "isp": d.get("isp"), "usage_type": d.get("usageType"), "domain": d.get("domain"),
+            "country": d.get("countryCode"), "is_tor": d.get("isTor"), "hostnames": d.get("hostnames")}
+
+
+async def api_greynoise(http: Http, key: str, t: Target) -> dict:
+    st, j = await _api_get(http, f"https://api.greynoise.io/v3/community/{urllib.parse.quote(t.value)}",
+                           {"key": key}, ok404=True)
+    if st == 404:
+        return {"seen": False, "message": "IP not observed scanning the internet (GreyNoise)"}
+    if st is None or st >= 400 or not isinstance(j, dict):
+        return j or {"error": "no response"}
+    return {k: j.get(k) for k in ("noise", "riot", "classification", "name", "last_seen", "link", "message")
+            if j.get(k) not in (None, "")}
+
+
+async def api_ipinfo(http: Http, key: str, t: Target) -> dict:
+    st, j = await _api_get(http, f"https://ipinfo.io/{urllib.parse.quote(t.value)}?token={key}")
+    if st is None or st >= 400 or not isinstance(j, dict):
+        return j or {"error": "no response"}
+    return {k: v for k, v in j.items() if k != "readme"}
+
+
+async def api_shodan(http: Http, key: str, t: Target) -> dict:
+    st, j = await _api_get(http, f"https://api.shodan.io/shodan/host/{urllib.parse.quote(t.value)}?key={key}",
+                           ok404=True)
+    if st == 404:
+        return {"found": False}
+    if st is None or st >= 400 or not isinstance(j, dict):
+        return j or {"error": "no response"}
+    vulns = j.get("vulns")
+    return {"org": j.get("org"), "isp": j.get("isp"), "os": j.get("os"), "country": j.get("country_name"),
+            "city": j.get("city"), "ports": j.get("ports"), "hostnames": j.get("hostnames"), "tags": j.get("tags"),
+            "vulns": sorted(vulns) if isinstance(vulns, (list, dict)) else [], "last_update": j.get("last_update"),
+            "services": [{"port": x.get("port"), "transport": x.get("transport"), "product": x.get("product"),
+                          "version": x.get("version")} for x in j.get("data", [])][:25]}
+
+
+async def api_securitytrails(http: Http, key: str, t: Target) -> dict:
+    st, j = await _api_get(http, f"https://api.securitytrails.com/v1/domain/{urllib.parse.quote(t.value)}"
+                           "/subdomains?children_only=false&include_inactive=true",
+                           {"APIKEY": key, "Accept": "application/json"})
+    if st is None or st >= 400 or not isinstance(j, dict):
+        return j or {"error": "no response"}
+    subs = [f"{x}.{t.value}" for x in j.get("subdomains", [])]
+    return {"subdomain_count": len(subs), "subdomains": subs[:300]}
+
+
+async def api_otx(http: Http, key: str, t: Target) -> dict:
+    kind = "domain" if t.kind == "domain" else ("IPv6" if ":" in t.value else "IPv4")
+    st, j = await _api_get(http, f"https://otx.alienvault.com/api/v1/indicators/{kind}/"
+                           f"{urllib.parse.quote(t.value)}/general", {"X-OTX-API-KEY": key})
+    if st is None or st >= 400 or not isinstance(j, dict):
+        return j or {"error": "no response"}
+    pi = j.get("pulse_info") or {}
+    return {"pulse_count": pi.get("count", 0),
+            "pulses": [{"name": p.get("name"), "tags": (p.get("tags") or [])[:8], "modified": p.get("modified")}
+                       for p in pi.get("pulses", [])[:8]],
+            "asn": j.get("asn"), "country": j.get("country_name"), "whois": j.get("whois")}
+
+
+async def api_urlscan(http: Http, key: str, t: Target) -> dict:
+    st, j = await _api_get(http, f"https://urlscan.io/api/v1/search/?size=15&q=domain:{urllib.parse.quote(t.value)}",
+                           {"API-Key": key})
+    if st is None or st >= 400 or not isinstance(j, dict):
+        return j or {"error": "no response"}
+    return {"total": j.get("total"),
+            "recent_scans": [{"url": (x.get("task") or {}).get("url"), "time": (x.get("task") or {}).get("time"),
+                              "ip": (x.get("page") or {}).get("ip"), "server": (x.get("page") or {}).get("server"),
+                              "report": x.get("result")} for x in j.get("results", [])]}
+
+
+async def api_veriphone(http: Http, key: str, t: Target) -> dict:
+    phone = t.value
+    if phonenumbers:
+        try:
+            phone = phonenumbers.format_number(phonenumbers.parse(t.value, "ZA"), phonenumbers.PhoneNumberFormat.E164)
+        except phonenumbers.NumberParseException:
+            pass
+    st, j = await _api_get(http, f"https://api.veriphone.io/v2/verify?phone={urllib.parse.quote(phone)}&key={key}")
+    if st is None or st >= 400 or not isinstance(j, dict):
+        return j or {"error": "no response"}
+    return {k: j.get(k) for k in ("phone_valid", "phone_type", "carrier", "country", "phone_region",
+                                  "international_number", "local_number", "e164") if j.get(k) not in (None, "")}
+
+
+@dataclass
+class Api:
+    id: str
+    name: str
+    env: str
+    signup: str
+    plan: str
+    kinds: tuple
+    what: str
+    test: Optional[tuple] = None          # (url with {key}, headers with {key}, ok statuses)
+    run: Optional[Callable] = None        # None = key is used inside an existing module
+
+
+APIS = [
+    Api("hunter", "Hunter.io", "HUNTER_API_KEY", "https://hunter.io/api-keys", "free plan", ("email", "domain"),
+        "email verify + public pages it appears on; staff emails", ("https://api.hunter.io/v2/account?api_key={key}", {}, (200,)),
+        api_hunter),
+    Api("virustotal", "VirusTotal", "VT_API_KEY", "https://www.virustotal.com/gui/my-apikey", "free, rate-limited",
+        ("domain", "ip"), "reputation, detections, categories, WHOIS data",
+        ("https://www.virustotal.com/api/v3/ip_addresses/8.8.8.8", {"x-apikey": "{key}"}, (200,)), api_virustotal),
+    Api("abuseipdb", "AbuseIPDB", "ABUSEIPDB_API_KEY", "https://www.abuseipdb.com/account/api", "free plan", ("ip",),
+        "abuse score, report count, ISP, usage type, Tor flag",
+        ("https://api.abuseipdb.com/api/v2/check?ipAddress=8.8.8.8", {"Key": "{key}"}, (200,)), api_abuseipdb),
+    Api("greynoise", "GreyNoise", "GREYNOISE_API_KEY", "https://viz.greynoise.io/signup", "free community API", ("ip",),
+        "is this IP a mass scanner / benign service?",
+        ("https://api.greynoise.io/v3/community/8.8.8.8", {"key": "{key}"}, (200, 404)), api_greynoise),
+    Api("ipinfo", "IPinfo", "IPINFO_TOKEN", "https://ipinfo.io/signup", "free plan", ("ip",),
+        "city/region/country, org/ASN, hostname, timezone", ("https://ipinfo.io/8.8.8.8?token={key}", {}, (200,)),
+        api_ipinfo),
+    Api("shodan", "Shodan", "SHODAN_API_KEY", "https://account.shodan.io", "free account", ("ip",),
+        "open ports, banners, products/versions, CVEs", ("https://api.shodan.io/api-info?key={key}", {}, (200,)),
+        api_shodan),
+    Api("securitytrails", "SecurityTrails", "SECURITYTRAILS_API_KEY", "https://securitytrails.com/app/account/credentials",
+        "free plan", ("domain",), "large subdomain history", ("https://api.securitytrails.com/v1/ping", {"APIKEY": "{key}"}, (200,)),
+        api_securitytrails),
+    Api("otx", "AlienVault OTX", "OTX_API_KEY", "https://otx.alienvault.com/settings", "free", ("domain", "ip"),
+        "threat-intel pulses mentioning the indicator",
+        ("https://otx.alienvault.com/api/v1/user/me", {"X-OTX-API-KEY": "{key}"}, (200,)), api_otx),
+    Api("urlscan", "urlscan.io", "URLSCAN_API_KEY", "https://urlscan.io/user/profile/", "free plan", ("domain",),
+        "history of scans/hosts/IPs seen for the domain", ("https://urlscan.io/user/quotas/", {"API-Key": "{key}"}, (200,)),
+        api_urlscan),
+    Api("veriphone", "Veriphone", "VERIPHONE_API_KEY", "https://veriphone.io", "free plan", ("phone",),
+        "phone validity, line type, carrier, region",
+        ("https://api.veriphone.io/v2/verify?phone=%2B14155552671&key={key}", {}, (200,)), api_veriphone),
+    # keys consumed inside existing modules
+    Api("brave", "Brave Search API", "BRAVE_API_KEY", "https://brave.com/search/api/", "free plan", ("name", "username"),
+        "reliable dorks (no more DuckDuckGo blocks)",
+        ("https://api.search.brave.com/res/v1/web/search?q=test&count=1", {"X-Subscription-Token": "{key}"}, (200,))),
+    Api("serpapi", "SerpAPI (Google)", "SERPAPI_API_KEY", "https://serpapi.com/manage-api-key", "free plan",
+        ("name", "username"), "Google results for dorks (fallback)", ("https://serpapi.com/account?api_key={key}", {}, (200,))),
+    Api("emailrep", "EmailRep", "EMAILREP_API_KEY", "https://emailrep.io/key", "free key", ("email",),
+        "higher limits for reputation + linked profiles"),
+    Api("github", "GitHub token", "GITHUB_TOKEN", "https://github.com/settings/tokens", "free (no scopes needed)",
+        ("username",), "higher API limits for --deep enrichment",
+        ("https://api.github.com/rate_limit", {"Authorization": "Bearer {key}"}, (200,))),
+    Api("hibp", "HaveIBeenPwned", "HIBP_API_KEY", "https://haveibeenpwned.com/API/Key", "PAID", ("email",),
+        "authoritative breach list for an email",
+        ("https://haveibeenpwned.com/api/v3/subscription/status", {"hibp-api-key": "{key}"}, (200,))),
+]
+API_BY_ID = {a.id: a for a in APIS}
+KEYLESS = ["XposedOrNot + LeakCheck public (breaches)", "crt.sh (certificate transparency)", "Cloudflare DoH (DNS)",
+           "RDAP (WHOIS replacement)", "Wayback Machine CDX", "Shodan InternetDB (ports/CVEs)",
+           "keys.openpgp.org (PGP keys)", "Gravatar", "DuckDuckGo (dorks, fallback)", "~50 public profile endpoints"]
+
+
+def api_findings(ctx: Ctx, t: Target, api_id: str, r: Any) -> None:
+    if not isinstance(r, dict):
+        return
+    if r.get("error"):
+        ctx.finding("INFO", t, f"{API_BY_ID[api_id].name}: {r['error']}")
+        return
+    if api_id == "hunter":
+        if r.get("sources"):
+            ctx.finding("MEDIUM", t, f"Hunter: address appears on {len(r['sources'])} public web page(s)")
+        if r.get("status") == "invalid":
+            ctx.finding("LOW", t, "Hunter: mailbox verification says INVALID")
+        if r.get("emails"):
+            ctx.finding("LOW", t, f"Hunter: {len(r['emails'])} public staff e-mail(s) found for this domain")
+    elif api_id == "virustotal":
+        mal = int((r.get("analysis") or {}).get("malicious", 0) or 0)
+        if mal:
+            ctx.finding("HIGH" if mal >= 3 else "MEDIUM", t, f"VirusTotal: {mal} engine(s) flag this as malicious")
+    elif api_id == "abuseipdb":
+        sc = r.get("abuse_score") or 0
+        if sc >= 25:
+            ctx.finding("HIGH" if sc >= 75 else "MEDIUM", t, f"AbuseIPDB confidence score {sc}% ({r.get('total_reports')} reports)")
+    elif api_id == "greynoise" and r.get("classification") == "malicious":
+        ctx.finding("HIGH", t, "GreyNoise classifies this IP as malicious")
+    elif api_id == "otx" and r.get("pulse_count"):
+        ctx.finding("MEDIUM", t, f"Appears in {r['pulse_count']} AlienVault OTX threat pulse(s)")
+    elif api_id == "shodan":
+        if r.get("vulns"):
+            ctx.finding("MEDIUM", t, f"Shodan lists {len(r['vulns'])} CVE(s) for this host (unverified)")
+        risky = [f"{p}/{RISKY_PORTS[p]}" for p in (r.get("ports") or []) if p in RISKY_PORTS]
+        if risky:
+            ctx.finding("MEDIUM", t, f"Shodan: risky exposed service(s): {', '.join(risky)}")
+    elif api_id == "securitytrails" and r.get("subdomain_count"):
+        ctx.finding("INFO", t, f"SecurityTrails knows {r['subdomain_count']} subdomain(s)")
+    elif api_id == "urlscan" and r.get("total"):
+        ctx.finding("INFO", t, f"urlscan.io has {r['total']} scan(s) involving this domain")
+
+
+async def mod_api(http: Http, t: Target, ctx: Ctx) -> dict:
+    jobs = [(a, a.run(http, get_key(a.id), t)) for a in APIS
+            if a.run and t.kind in a.kinds and get_key(a.id)]
+    if not jobs:
+        return {}
+    info(f"{t.value}: querying {len(jobs)} API(s): " + ", ".join(a.name for a, _ in jobs))
+    out: dict[str, Any] = {}
+    for (a, _), r in zip(jobs, await asyncio.gather(*(j for _, j in jobs), return_exceptions=True)):
+        if isinstance(r, Exception):
+            r = {"error": f"{type(r).__name__}: {redact(r)}"}
+        out[a.id] = r
+        api_findings(ctx, t, a.id, r)
+    return out
+
+
+async def test_key(api: Api, key: str) -> str:
+    if not api.test:
+        return "saved (this service can't be verified without using quota)"
+    url, hdrs, okst = api.test
+    async with Http(15, 2, None, 0) as h:
+        r = await h.get(url.format(key=key), headers={k: v.format(key=key) for k, v in hdrs.items()},
+                        accept_json=True, retries=0, detect_blocks=False)
+    if r is None:
+        return "network error - key saved, test inconclusive"
+    if r.status in okst:
+        return "VALID"
+    if r.status in (401, 403):
+        return f"REJECTED (HTTP {r.status}) - check the key"
+    if r.status == 429:
+        return "valid but currently rate-limited (HTTP 429)"
+    return f"unexpected HTTP {r.status} - key saved, test inconclusive"
+
+
+def list_apis() -> None:
+    print(C.c(C.CY, "\n  FREE OSINT API REGISTRY") + C.c(C.D, f"   (keys: {KEYS_FILE})"))
+    for i, a in enumerate(APIS, 1):
+        k = get_key(a.id)
+        st = C.c(C.G, f"SET {mask(k)}") if k else C.c(C.D, "not set")
+        print(f"  {C.c(C.M, '[' + str(i).rjust(2) + ']')} {a.name:<18} {st:<22} {a.plan:<22} {a.what}")
+        print(C.c(C.D, f"       {a.signup}   env: {a.env}   targets: {', '.join(a.kinds)}"))
+    print(C.c(C.CY, "\n  KEYLESS SOURCES ALREADY BUILT IN"))
+    for k in KEYLESS:
+        print(f"   - {k}")
+
+
+def key_flow(a: Api) -> None:
+    cur = get_key(a.id)
+    print(C.c(C.CY, f"\n  {a.name.upper()}") + C.c(C.D, f"  ({a.plan})"))
+    print(f"  Unlocks : {a.what}\n  Targets : {', '.join(a.kinds)}\n  Get key : {C.c(C.CY, a.signup)}")
+    if os.environ.get(a.env):
+        warn(f"Environment variable {a.env} is set and takes precedence over a saved key.")
+    if cur:
+        n = choose(f"{a.name.upper()} - key is set ({mask(cur)})", ["Replace key", "Test key", "Remove key"])
+        if n is None:
+            return
+        if n == 2:
+            res = asyncio.run(test_key(a, cur))
+            (ok if res == "VALID" else warn)(f"{a.name}: {res}")
+            return
+        if n == 3:
+            KEYS.pop(a.id, None)
+            if save_keys():
+                ok(f"{a.name} key removed.")
+            return
+    prompt = "  Paste API key (hidden; blank to cancel)> "
+    try:
+        key = (getpass.getpass(C.c(C.M, prompt)) if sys.stdin.isatty() else input(C.c(C.M, prompt))).strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return
+    if not key:
+        warn("Cancelled.")
+        return
+    KEYS[a.id] = key
+    if save_keys():
+        ok(f"{a.name} key saved ({mask(key)}).")
+    res = asyncio.run(test_key(a, key))
+    (ok if res in ("VALID",) or res.startswith("saved") else warn)(f"{a.name}: {res}")
+
+
+def api_menu() -> bool:
+    """Returns True when the user chose 'DONE' (jump straight back to the main menu)."""
+    while True:
+        opts = []
+        for a in APIS:
+            k = get_key(a.id)
+            opts.append(f"{a.name:<18} {('[SET ' + mask(k) + ']') if k else '[not set]':<16} {a.what[:52]}")
+        opts.append("Show keyless sources already built in / full registry")
+        opts.append("DONE - return to main menu")
+        n = choose(f"API KEYS - more data per target ({sum(1 for a in APIS if get_key(a.id))}/{len(APIS)} configured)",
+                   opts)
+        if n is None:
+            return False
+        if n == len(APIS) + 2:
+            return True
+        if n == len(APIS) + 1:
+            list_apis()
+        else:
+            key_flow(APIS[n - 1])
+
+
+# --------------------------------------------------------------------------- #
 # Correlation across sources (unverified: may mix up different people)
 # --------------------------------------------------------------------------- #
 def correlate(results: list) -> dict:
@@ -1376,6 +1829,9 @@ async def run_target(http: Http, t: Target, ctx: Ctx, gate: asyncio.Semaphore) -
         out: dict[str, Any] = {"target": str(t)}
         try:
             out["result"] = await MODULES[t.kind](http, t, ctx)
+            api = await mod_api(http, t, ctx)
+            if api:
+                out["api"] = api
             if ctx.args.exposure and t not in ctx.args.derived and t.kind in ("email", "username", "name", "phone"):
                 out["exposure"] = await mod_exposure(http, t, ctx)
         except Exception as e:  # keep batch alive
@@ -1470,6 +1926,9 @@ def render_html(meta: dict, results: list, findings: list, corr: dict) -> str:
             inner.append(f"<div class='warn'>Error: {E(r['error'])}</div>")
         for k, v in (r.get("result") or {}).items():
             inner.append(f"<details><summary>{E(k)}</summary>{rv(v)}</details>")
+        if r.get("api"):
+            inner.append(f"<details open><summary class='LOW'>api enrichment ({E(', '.join(r['api']))})</summary>"
+                         f"{rv(r['api'])}</details>")
         if r.get("exposure"):
             inner.append("<details open><summary class='HIGH'>exposure (links shown as text only)</summary>"
                          f"{rv(r['exposure'], plain=True)}</details>")
@@ -1531,16 +1990,19 @@ async def amain(args: argparse.Namespace) -> int:
     info(f"{len(targets)} target(s): " + ", ".join(str(t) for t in targets[:10]) + ("..." if len(targets) > 10 else ""))
     info(f"Stealth level {args.stealth} | proxies: {len([p for p in args.proxies if p]) or 'none (direct)'} "
          f"| canary {'on' if args.canary else 'off'} | confirm-404 {'on' if args.confirm404 else 'off'}")
+    live = [a.name for a in APIS if get_key(a.id)]
+    info(f"APIs configured: {', '.join(live) if live else 'none (add keys: menu 10 -> API keys)'}")
     ctx = Ctx(args)
     gate = asyncio.Semaphore(args.parallel)
     t0 = time.time()
     async with Http(args.timeout, args.threads, args.proxies, args.stealth) as http:
         results = await asyncio.gather(*(run_target(http, t, ctx, gate) for t in targets))
-        nreq, nblk = http.requests, http.block_events
+        nreq, nblk, search_used = http.requests, http.block_events, http.search_used
     outdir = Path(args.output or f"digit_scrape_output/{datetime.now().strftime('%Y%m%d_%H%M%S')}").expanduser()
     meta = {"tool": f"{TOOL} v{__version__}", "generated": datetime.now(timezone.utc).isoformat(),
             "targets": [str(t) for t in targets], "consent_ref": args.consent_ref, "requests": nreq,
-            "block_events": nblk, "stealth": args.stealth, "elapsed_s": round(time.time() - t0, 2)}
+            "block_events": nblk, "stealth": args.stealth, "apis": live,
+            "search_providers": dict(search_used), "elapsed_s": round(time.time() - t0, 2)}
     results = list(results)
     corr = correlate(results)
     write_report(outdir, meta, results, ctx.findings, corr, args.formats)
@@ -1608,7 +2070,8 @@ def settings_menu(args: argparse.Namespace) -> None:
             f"Search-engine dorks .. {'ON' if args.dorks else 'off'}",
             f"Report formats ....... {', '.join(args.formats) or 'json only'}",
             f"Output folder ........ {args.output or 'auto (timestamped)'}",
-            f"Accuracy checks ...... {acc}"])
+            f"Accuracy checks ...... {acc}",
+            f"API keys ............. {sum(1 for a in APIS if get_key(a.id))}/{len(APIS)} configured  (more data per target)"])
         if c is None:
             return
         if c == 1:
@@ -1661,6 +2124,9 @@ def settings_menu(args: argparse.Namespace) -> None:
                                            "Strict (canary + re-verify every 404)", "Off (fastest)"], 1)
             if n:
                 args.canary, args.confirm404 = [(True, False), (True, True), (False, False)][n - 1]
+        elif c == 8:
+            if api_menu():
+                return
 
 
 def run_menu(args: argparse.Namespace) -> int:
@@ -1748,6 +2214,8 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
     p.add_argument("--accept", action="store_true", help="accept the legal disclaimer non-interactively")
     p.add_argument("--no-color", action="store_true")
     p.add_argument("-v", "--verbose", action="store_true")
+    p.add_argument("--list-apis", action="store_true", help="show the free OSINT API registry and key status")
+    p.add_argument("--set-key", metavar="ID", help="save an API key for service ID (hidden prompt), e.g. hunter")
     p.add_argument("--selftest", action="store_true", help="run offline self-tests and exit")
     p.add_argument("--version", action="version", version=f"{TOOL} {__version__}")
     args = p.parse_args(argv)
@@ -1813,6 +2281,8 @@ def selftest() -> int:
                       [{"target": "email:<script>alert(1)</script>", "result": {"k": "<img src=x onerror=1>"},
                         "exposure": {"hits": [{"url": "https://e.com/<b>", "title": "t"}]}}],
                       [{"severity": "HIGH", "target": "t", "finding": "<script>x</script>"}], correlate([]))
+    assert "api enrichment" in render_html({"targets": ["x"], "requests": 1, "elapsed_s": 0.1, "generated": "n", "consent_ref": None},
+                                           [{"target": "ip:1.1.1.1", "result": {}, "api": {"abuseipdb": {"abuse_score": 5}}}], [], correlate([]))
     assert "<script>alert(1)" not in xss and "<img src=x" not in xss and "href='https://e.com" not in xss
     assert decode_body(b"caf\xc3\xa9", None) == "caf\u00e9" and decode_body(b"x", "no-such-codec") == "x"
     from aiohttp import web
@@ -1831,6 +2301,73 @@ def selftest() -> int:
             assert r and r.text == "x", r
         await runner.cleanup()
     asyncio.run(regress())
+
+    # --- API keys / registry / providers -----------------------------------
+    import tempfile
+    global KEYS_FILE, CONF_DIR
+    saved_paths = (KEYS_FILE, CONF_DIR)
+    with tempfile.TemporaryDirectory() as td:
+        CONF_DIR, KEYS_FILE = Path(td) / "cfg", Path(td) / "cfg" / "keys.json"
+        KEYS.clear()
+        KEYS["hunter"] = "abcdef123456"
+        assert save_keys()
+        KEYS.clear()
+        load_keys()
+        assert KEYS == {"hunter": "abcdef123456"} and mask(KEYS["hunter"]) == "****3456"
+        if os.name == "posix":
+            assert (KEYS_FILE.stat().st_mode & 0o777) == 0o600
+        assert get_key("hunter") == "abcdef123456" and get_key("nope") is None
+    KEYS_FILE, CONF_DIR = saved_paths
+    KEYS.clear()
+    assert "SECRET" not in redact("https://x/y?api_key=SECRET&a=1") and "a=1" in redact("https://x/y?api_key=SECRET&a=1")
+    assert len({a.id for a in APIS}) == len(APIS) and all(a.id in API_BY_ID for a in APIS)
+
+    canned = {
+        "hunter.io/v2/email-verifier": {"data": {"status": "valid", "score": 90, "sources": [{"domain": "a.com", "uri": "http://a.com/x"}]}},
+        "hunter.io/v2/domain-search": {"data": {"organization": "Org", "emails": [{"value": "a@b.co", "first_name": "A", "sources": [1]}]}},
+        "abuseipdb.com": {"data": {"abuseConfidenceScore": 80, "totalReports": 5, "isp": "X"}},
+        "api.search.brave.com": {"web": {"results": [{"title": "T", "url": "https://t.com"}]}},
+    }
+
+    async def fake(self, method, url, **kw):
+        for k, v in canned.items():
+            if k in url:
+                return Resp(200, json.dumps(v), url)
+        if "greynoise" in url:
+            return Resp(404, "", url)
+        if "serpapi" in url:
+            return Resp(429, "", url)
+        if "duckduckgo" in url:
+            return Resp(200, '<a class="result__a" href="https://ddg.example/r">D</a>', url)
+        return Resp(401, "", url)
+    real_req = Http.request
+    Http.request = fake
+
+    async def api_checks() -> None:
+        async with Http(5, 5, None, 0) as h:
+            v = await api_hunter(h, "k", Target("email", "x@y.com"))
+            assert v["status"] == "valid" and v["sources"][0]["domain"] == "a.com"
+            d = await api_hunter(h, "k", Target("domain", "y.com"))
+            assert d["emails"][0]["name"] == "A"
+            ab = await api_abuseipdb(h, "k", Target("ip", "1.2.3.4"))
+            assert ab["abuse_score"] == 80
+            assert (await api_greynoise(h, "k", Target("ip", "1.2.3.4")))["seen"] is False
+            bad_key = await api_ipinfo(h, "k", Target("ip", "1.2.3.4"))
+            assert "rejected" in bad_key["error"]
+            ctx = Ctx(argparse.Namespace())
+            api_findings(ctx, Target("ip", "1.2.3.4"), "abuseipdb", ab)
+            assert ctx.findings and ctx.findings[0]["severity"] == "HIGH"
+            KEYS["brave"] = "bk"
+            assert (await search(h, "q"))[0]["url"] == "https://t.com" and h.search_used["brave"] == 1
+            KEYS.pop("brave")
+            KEYS["serpapi"] = "sk"                      # rate-limited -> must fall through to DuckDuckGo
+            assert (await search(h, "q"))[0]["url"] == "https://ddg.example/r" and h.search_used["ddg"] == 1
+            KEYS.clear()
+    try:
+        asyncio.run(api_checks())
+    finally:
+        Http.request = real_req
+        KEYS.clear()
     print("selftest: all assertions passed")
     return 0
 
@@ -1842,6 +2379,16 @@ def main() -> int:
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.WARNING, format="%(levelname)s %(message)s")
     if args.selftest:
         return selftest()
+    load_keys()
+    if args.list_apis:
+        list_apis()
+        return 0
+    if args.set_key:
+        if args.set_key not in API_BY_ID:
+            bad(f"Unknown service '{args.set_key}'. Valid IDs: {', '.join(API_BY_ID)}")
+            return 2
+        key_flow(API_BY_ID[args.set_key])
+        return 0
     banner()
     accept_terms(args.accept)
     try:
