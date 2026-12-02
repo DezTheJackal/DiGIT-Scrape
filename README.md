@@ -1,4 +1,4 @@
-# DiGIT-Scrape v1.1.2
+# DiGIT-Scrape v1.2.0
 
 ```
     ____  _ ________________   _____
@@ -24,14 +24,43 @@ DiGIT-Scrape queries public sources and free APIs only, **never downloads explic
 or share it, and report it (IWF, NCMEC, local law enforcement). The authors accept no liability for
 misuse. The tool shows this disclaimer on every run and asks for `I AGREE` on first use.
 
+## API keys: more data per target (v1.2)
+
+A built-in registry of **free-tier OSINT APIs** unlocks extra data. Add a key in 4 steps, no config files:
+
+`menu 10 (Settings)` > `8 (API keys)` > pick the service number > paste the key (hidden input) > `DONE`
+
+The key is saved to `~/.config/digit_scrape/keys.json` (chmod 600), auto-tested, and used on every scan. Environment
+variables (e.g. `HUNTER_API_KEY`) override saved keys. Keys are never written to reports and are redacted from logs.
+Also available on the CLI: `--list-apis` and `--set-key hunter`.
+
+| Service | Targets | What it adds |
+|---|---|---|
+| Hunter.io | email, domain | mailbox verification, public pages the address appears on, staff e-mails for a domain |
+| VirusTotal | domain, IP | detections, reputation, categories, WHOIS data |
+| AbuseIPDB | IP | abuse score, report count, ISP, usage type, Tor flag |
+| GreyNoise | IP | mass-scanner / benign / malicious classification |
+| IPinfo | IP | city/region/country, org/ASN, hostname, timezone |
+| Shodan | IP | ports, banners, products/versions, CVEs |
+| SecurityTrails | domain | large subdomain history |
+| AlienVault OTX | domain, IP | threat-intel pulses mentioning the indicator |
+| urlscan.io | domain | history of scans, hosts and IPs seen for the domain |
+| Veriphone | phone | validity, line type, carrier, region |
+| Brave Search / SerpAPI | name, username | reliable dorks; the tool falls back Brave > SerpAPI > DuckDuckGo |
+| EmailRep | email | higher limits for reputation and linked profiles |
+| GitHub token | username | higher API limits for `--deep` |
+| HaveIBeenPwned | email | authoritative breach list (paid) |
+
+Plans and limits are set by each provider and can change; sign-up links are shown in the menu. Keyless sources
+(XposedOrNot, LeakCheck public, crt.sh, DoH, RDAP, Wayback, InternetDB, openPGP, Gravatar) keep working without any key.
+
 ## Install
 
 ```bash
 pip install aiohttp            # required
 pip install phonenumbers       # optional: carrier/region analysis
 pip install aiohttp-socks      # optional: SOCKS5 proxies / --tor
-export HIBP_API_KEY=...        # optional: adds HaveIBeenPwned to email checks
-export GITHUB_TOKEN=...        # optional: higher GitHub API limits for --deep
+# API keys can be set from the menu (10 > 8) or via env vars, see the API section above
 ```
 
 ## Usage
@@ -120,6 +149,7 @@ Apache License 2.0. See `LICENSE` and `NOTICE`. Copyright 2026 DezTheJackal.
 
 ## Changelog
 
+- **1.2.0**: API key system with a built-in free OSINT API registry (15 services), menu-driven key entry with hidden input and auto-test, local `chmod 600` key store, key redaction in logs, enrichment modules for email/domain/IP/phone, Brave/SerpAPI search providers with automatic fallback, API results in the HTML report, `--list-apis` / `--set-key`.
 - **1.1.2**: fixed crash on servers that send no charset header (`Cannot compute fallback encoding`), which aborted email scans; a single failed request can no longer abort a whole module; added regression test.
 - **1.1.1**: every menu choice is now a number (yes/no, stealth, proxy, formats, accuracy); only targets, paths and references are typed.
 - **1.1.0**: interactive 1-10 menu, HTML dashboard, resilient HTTP layer (rotation, pacing, canary, cooldown re-pass, proxies/Tor), profile extraction and cross-source correlation, `--deep` GitHub enrichment, TLS/headers/takeover/InternetDB checks, ~50 username sites.
