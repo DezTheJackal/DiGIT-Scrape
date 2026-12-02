@@ -1,4 +1,4 @@
-# DiGIT-Scrape v1.2.0
+# DiGIT-Scrape v1.2.1
 
 ```
     ____  _ ________________   _____
@@ -79,7 +79,7 @@ python3 digit_scrape.py -t john@example.com --exposure --consent-ref CLIENT-042
 python3 digit_scrape.py --selftest                          # offline self-tests
 ```
 
-Batch file: one target per line, `#` comments, optional `type:value` prefix (see `targets.example.txt`).
+Batch file: one target per line, `#` comment lines and trailing `# notes`, optional `type:value` prefix (see `targets.example.txt`).
 
 | Flag | Purpose |
 |---|---|
@@ -149,6 +149,7 @@ Apache License 2.0. See `LICENSE` and `NOTICE`. Copyright 2026 DezTheJackal.
 
 ## Changelog
 
+- **1.2.1**: batch files accept trailing `# notes`; case-insensitive de-duplication; `--pivot` no longer scans freemail domains (gmail.com etc.) or numeric local-parts (student numbers); explicit `email:`/`domain:` prefixes are normalised; `.gitignore` keeps case data and outputs out of the repo.
 - **1.2.0**: API key system with a built-in free OSINT API registry (15 services), menu-driven key entry with hidden input and auto-test, local `chmod 600` key store, key redaction in logs, enrichment modules for email/domain/IP/phone, Brave/SerpAPI search providers with automatic fallback, API results in the HTML report, `--list-apis` / `--set-key`.
 - **1.1.2**: fixed crash on servers that send no charset header (`Cannot compute fallback encoding`), which aborted email scans; a single failed request can no longer abort a whole module; added regression test.
 - **1.1.1**: every menu choice is now a number (yes/no, stealth, proxy, formats, accuracy); only targets, paths and references are typed.
